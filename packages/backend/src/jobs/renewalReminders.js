@@ -1,6 +1,7 @@
 const Stripe = require('stripe');
 const { pool } = require('../db');
 const { sendRenewalReminderEmail } = require('../services/email');
+const { getTierName } = require('../services/pricing');
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const FRONTEND_URL = process.env.STUDIO_URL || 'https://studio.will-barnard.com';
@@ -50,7 +51,7 @@ async function sendReminderBatch({ column, upper, lower, daysUntil }) {
     try {
       const { amountCents, currency } = await getUpcomingChargeAmount(sub);
       await sendRenewalReminderEmail(sub.email, sub.name, {
-        tier: sub.tier,
+        tier: await getTierName(sub.tier),
         amountCents,
         currency,
         renewalDate: sub.current_period_end,

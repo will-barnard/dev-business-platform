@@ -10,6 +10,7 @@ const billingRoutes = require('./routes/billing');
 const usersRoutes = require('./routes/users');
 const conversationsRoutes = require('./routes/conversations');
 const { runRenewalReminderCheck } = require('./jobs/renewalReminders');
+const { importEnvPrices } = require('./services/pricing');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -40,7 +41,14 @@ app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-initDb().then(() => {
+initDb().then(async () => {
+  // One-time move of the old PRICE_* env vars into the admin pricing tiers.
+  try {
+    await importEnvPrices();
+  } catch (err) {
+    console.error('Stripe price import from env failed (prices can still be set in admin):', err);
+  }
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Backend running on port ${PORT}`);
   });

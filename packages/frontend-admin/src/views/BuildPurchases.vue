@@ -29,9 +29,7 @@
           </select>
           <select v-model="manual.tier" required class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500 transition-colors">
             <option value="">Select tier…</option>
-            <option value="basic">Basic</option>
-            <option value="professional">Professional</option>
-            <option value="enterprise">Enterprise</option>
+            <option v-for="t in tiers" :key="t.slug" :value="t.slug">{{ t.name }}</option>
           </select>
           <select v-model="manual.build_status" class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500 transition-colors">
             <option value="not_started">Start as: Queued</option>
@@ -75,7 +73,7 @@
               <span v-if="p.is_manual" class="text-[10px] font-mono bg-slate-700 text-slate-300 px-1.5 py-0.5 rounded">manual</span>
             </div>
             <p class="text-xs text-slate-500 mt-1">
-              <span class="capitalize text-slate-300">{{ p.tier }}</span>
+              <span class="text-slate-300">{{ tierName(p.tier) }}</span>
               <span v-if="p.amount_cents"> · {{ formatAmount(p.amount_cents) }}</span>
               · paid {{ formatDate(p.paid_at) }}
               <span v-if="p.build_ready_email_sent_at"> · ready email sent {{ formatDate(p.build_ready_email_sent_at) }}</span>
@@ -113,7 +111,15 @@ import { ref, computed, onMounted } from 'vue';
 
 const purchases = ref([]);
 const users = ref([]);
+const tiers = ref([]);
 const loading = ref(true);
+
+// Display name for a tier slug; retired tiers fall back to the capitalized slug.
+function tierName(slug) {
+  const t = tiers.value.find(x => x.slug === slug);
+  if (t?.name) return t.name;
+  return slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : '';
+}
 
 const manual = ref({ user_id: '', tier: '', build_status: 'not_started' });
 const manualSaving = ref(false);
@@ -158,10 +164,12 @@ function formatAmount(cents) {
 async function loadAll() {
   loading.value = true;
   try {
-    const [pRes, uRes] = await Promise.all([
+    const [pRes, uRes, sRes] = await Promise.all([
       fetch('/api/billing/admin/build-purchases', { credentials: 'include' }),
       fetch('/api/users', { credentials: 'include' }),
+      fetch('/api/settings'),
     ]);
+    if (sRes.ok) tiers.value = (await sRes.json()).pricing || [];
     if (pRes.ok) {
       const data = await pRes.json();
       purchases.value = data.map(p => ({ ...p, _saving: false, _msg: '', _err: '' }));

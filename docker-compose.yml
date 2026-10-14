@@ -30,6 +30,8 @@ services:
       - ADMIN_URL=${ADMIN_URL:-https://admin.will-barnard.com}
       - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      # DEPRECATED: Stripe price IDs now live in admin → Settings → Pricing Tiers.
+      # Only read once, on the first boot after the upgrade, to import them. Remove after that deploy.
       - PRICE_BASIC_MONTHLY=${PRICE_BASIC_MONTHLY}
       - PRICE_BASIC_YEARLY=${PRICE_BASIC_YEARLY}
       - PRICE_PROFESSIONAL_MONTHLY=${PRICE_PROFESSIONAL_MONTHLY}

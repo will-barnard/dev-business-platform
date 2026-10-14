@@ -15,7 +15,7 @@
           <h3 class="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-4">Current Plan</h3>
           <div class="flex items-center justify-between mb-4">
             <div>
-              <p class="text-xl font-bold text-white capitalize">{{ subscription.tier }}</p>
+              <p class="text-xl font-bold text-white">{{ tierName(subscription.tier) }}</p>
               <p class="text-sm text-slate-400 capitalize">{{ subscription.billing_interval }} billing</p>
             </div>
             <span class="text-xs font-mono bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/20 capitalize">
@@ -60,7 +60,7 @@
           <p class="text-xs font-mono text-slate-500 uppercase tracking-wider">Recommended for your build</p>
           <div class="rounded-xl border border-emerald-500/40 bg-slate-900/30 p-5">
             <div class="flex items-baseline justify-between mb-3">
-              <p class="text-base font-semibold text-white capitalize">{{ build.tier }}</p>
+              <p class="text-base font-semibold text-white">{{ tierName(build.tier) }}</p>
               <span class="text-xs font-mono text-emerald-400">Build paid</span>
             </div>
 
@@ -74,7 +74,7 @@
                 <span :class="['inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform', interval === 'yearly' ? 'translate-x-5' : 'translate-x-1']" />
               </button>
               <span :class="['text-sm font-medium', interval === 'yearly' ? 'text-white' : 'text-slate-500']">
-                Yearly <span class="text-emerald-400 text-xs ml-1">Save 20%</span>
+                Yearly <span class="text-emerald-400 text-xs ml-1">2 months free</span>
               </span>
             </div>
 
@@ -116,7 +116,7 @@
               <p class="text-xs font-mono text-emerald-400 mb-1">// step 1 of 2 — in progress</p>
               <h3 class="text-lg font-bold text-white">Your site is being built</h3>
               <p class="text-sm text-slate-400 mt-1">
-                We've got your <span class="capitalize font-medium text-slate-300">{{ build.tier }}</span> build payment.
+                We've got your <span class="font-medium text-slate-300">{{ tierName(build.tier) }}</span> build payment.
                 We'll email you as soon as it's ready to launch — that's when you'll start your subscription.
               </p>
             </div>
@@ -165,7 +165,7 @@
             <span :class="['inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform', interval === 'yearly' ? 'translate-x-5' : 'translate-x-1']" />
           </button>
           <span :class="['text-xs font-medium', interval === 'yearly' ? 'text-white' : 'text-slate-500']">
-            Yearly <span class="text-emerald-400 ml-1">Save 20%</span>
+            Yearly <span class="text-emerald-400 ml-1">2 months free</span>
           </span>
         </div>
 
@@ -301,6 +301,13 @@ async function loadData() {
 
 function tierSlug(t) {
   return t.slug || t.name?.toLowerCase();
+}
+
+// Display name for a tier slug; retired tiers fall back to the capitalized slug.
+function tierName(slug) {
+  const t = tiers.value.find(x => tierSlug(x) === slug);
+  if (t?.name) return t.name;
+  return slug ? slug.charAt(0).toUpperCase() + slug.slice(1) : '';
 }
 
 function currentPrice(t) {

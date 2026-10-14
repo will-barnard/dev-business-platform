@@ -4,29 +4,16 @@ const { pool } = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { sendBuildReadyEmail, sendPurchaseNotification } = require('../services/email');
 const { runRenewalReminderCheck } = require('../jobs/renewalReminders');
+const pricing = require('../services/pricing');
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const FRONTEND_URL = process.env.STUDIO_URL || 'https://studio.will-barnard.com';
 
-// Recurring subscription prices (existing)
-const PRICE_MAP = {
-  [process.env.PRICE_BASIC_MONTHLY]: { tier: 'basic', interval: 'monthly' },
-  [process.env.PRICE_BASIC_YEARLY]: { tier: 'basic', interval: 'yearly' },
-  [process.env.PRICE_PROFESSIONAL_MONTHLY]: { tier: 'professional', interval: 'monthly' },
-  [process.env.PRICE_PROFESSIONAL_YEARLY]: { tier: 'professional', interval: 'yearly' },
-  [process.env.PRICE_ENTERPRISE_MONTHLY]: { tier: 'enterprise', interval: 'monthly' },
-  [process.env.PRICE_ENTERPRISE_YEARLY]: { tier: 'enterprise', interval: 'yearly' },
-};
-const VALID_PRICE_IDS = new Set(Object.keys(PRICE_MAP).filter(Boolean));
+// Stripe price IDs live on the pricing tiers in the admin dashboard (site_settings.pricing),
+// not in env — see services/pricing.js.
 
-// One-time build prices — keyed by tier slug.
-const BUILD_PRICE_MAP = {
-  basic: process.env.PRICE_BUILD_BASIC,
-  professional: process.env.PRICE_BUILD_PROFESSIONAL,
-  enterprise: process.env.PRICE_BUILD_ENTERPRISE,
-};
-const BUILD_PRICE_IDS = new Set(Object.values(BUILD_PRICE_MAP).filter(Boolean));
+const STRIPE_INTERVAL_TO_OURS = { month: 'monthly', year: 'yearly' };
 
 const router = express.Router();
 
@@ -51,7 +38,8 @@ router.post('/create-checkout-session', requireAuth, async (req, res) => {
   try {
     const { priceId } = req.body;
 
-    if (!priceId || !VALID_PRICE_IDS.has(priceId)) {
+    const priceInfo = await pricing.getSubscribablePrice(priceId);
+    if (!priceInfo) {
       return res.status(400).json({ error: 'Invalid price ID' });
     }
 
@@ -69,6 +57,13 @@ router.post('/create-checkout-session', requireAuth, async (req, res) => {
         code: 'build_not_ready',
       });
     }
+    // Tier changes only happen through a new build — the subscription must match the build.
+    if (priceInfo.tier !== build.tier) {
+      return res.status(400).json({
+        error: 'That plan doesn\'t match the tier your site was built on.',
+        code: 'tier_mismatch',
+      });
+    }
 
     const { rows } = await pool.query('SELECT email FROM users WHERE id = $1', [req.user.id]);
     if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
@@ -84,6 +79,11 @@ router.post('/create-checkout-session', requireAuth, async (req, res) => {
       line_items: [{ price: priceId, quantity: 1 }],
       allow_promotion_codes: true,
       client_reference_id: String(req.user.id),
+      // Stamped on the subscription so the webhook knows the tier even after the
+      // tier's prices are changed in the admin dashboard.
+      subscription_data: {
+        metadata: { tier: priceInfo.tier, user_id: String(req.user.id) },
+      },
       success_url: `${FRONTEND_URL}/billing/success`,
       cancel_url: `${FRONTEND_URL}/billing/cancel`,
     };
@@ -106,7 +106,7 @@ router.post('/create-checkout-session', requireAuth, async (req, res) => {
 router.post('/create-build-checkout-session', requireAuth, async (req, res) => {
   try {
     const { tier } = req.body;
-    const priceId = BUILD_PRICE_MAP[tier];
+    const priceId = tier ? await pricing.getBuildPriceId(tier) : null;
     if (!tier || !priceId) {
       return res.status(400).json({ error: 'Invalid or unconfigured build tier' });
     }
@@ -168,30 +168,35 @@ router.get('/build-purchase', requireAuth, async (req, res) => {
   }
 });
 
-// In-memory cache of tier → restricted Billing Portal Configuration id, backed
-// by site_settings so it survives restarts (Stripe configs don't need to be
-// recreated once made — we just reuse the id).
+// In-memory cache of tier → { id, prices } for the restricted Billing Portal
+// Configuration, backed by site_settings so it survives restarts. A config is
+// reused until the tier's prices change in the admin dashboard, then rebuilt.
 const PORTAL_CONFIG_CACHE = {};
+
+function samePrices(a, b) {
+  return [...(a || [])].sort().join(',') === [...(b || [])].sort().join(',');
+}
 
 // Tier changes only happen through a new build purchase (different tiers are
 // different builds), so the self-serve portal should never offer them. This
 // builds (once per tier, then caches) a restricted Billing Portal Configuration
 // that only allows: canceling, or switching between that tier's monthly/yearly price.
 async function getOrCreateRestrictedPortalConfig(tier) {
-  if (PORTAL_CONFIG_CACHE[tier]) return PORTAL_CONFIG_CACHE[tier];
+  const allowedPrices = await pricing.getTierSubscriptionPrices(tier);
+  if (allowedPrices.length === 0) {
+    throw new Error(`No configured subscription prices for tier "${tier}"`);
+  }
+
+  const cached = PORTAL_CONFIG_CACHE[tier];
+  if (cached && samePrices(cached.prices, allowedPrices)) return cached.id;
 
   const settingKey = `stripe_portal_config_${tier}`;
   const { rows } = await pool.query('SELECT value FROM site_settings WHERE key = $1', [settingKey]);
-  if (rows.length > 0 && rows[0].value?.id) {
-    PORTAL_CONFIG_CACHE[tier] = rows[0].value.id;
-    return rows[0].value.id;
-  }
-
-  const monthlyPriceId = process.env[`PRICE_${tier.toUpperCase()}_MONTHLY`];
-  const yearlyPriceId = process.env[`PRICE_${tier.toUpperCase()}_YEARLY`];
-  const allowedPrices = [monthlyPriceId, yearlyPriceId].filter(Boolean);
-  if (allowedPrices.length === 0) {
-    throw new Error(`No configured subscription prices for tier "${tier}"`);
+  const stored = rows[0]?.value;
+  // Configs saved before prices moved to the admin have no `prices` — treat as stale.
+  if (stored?.id && samePrices(stored.prices, allowedPrices)) {
+    PORTAL_CONFIG_CACHE[tier] = { id: stored.id, prices: stored.prices };
+    return stored.id;
   }
 
   // Monthly/yearly prices for a tier share one underlying Stripe Product.
@@ -219,10 +224,10 @@ async function getOrCreateRestrictedPortalConfig(tier) {
     `INSERT INTO site_settings (key, value, updated_at)
      VALUES ($1, $2, NOW())
      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
-    [settingKey, JSON.stringify({ id: config.id })]
+    [settingKey, JSON.stringify({ id: config.id, prices: allowedPrices })]
   );
 
-  PORTAL_CONFIG_CACHE[tier] = config.id;
+  PORTAL_CONFIG_CACHE[tier] = { id: config.id, prices: allowedPrices };
   return config.id;
 }
 
@@ -263,17 +268,13 @@ router.post('/portal-session', requireAuth, async (req, res) => {
 
 // ── Available price IDs (for frontend plan selection) ──
 // Subscription price IDs keyed `<tier>_<interval>`, plus build_<tier> for one-time builds.
-router.get('/prices', (req, res) => {
-  const prices = {};
-  for (const [priceId, meta] of Object.entries(PRICE_MAP)) {
-    if (!priceId) continue;
-    prices[`${meta.tier}_${meta.interval}`] = priceId;
+router.get('/prices', async (req, res) => {
+  try {
+    res.json(await pricing.getPublicPriceIds());
+  } catch (err) {
+    console.error('Get prices error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
-  for (const [tier, priceId] of Object.entries(BUILD_PRICE_MAP)) {
-    if (!priceId) continue;
-    prices[`build_${tier}`] = priceId;
-  }
-  res.json(prices);
 });
 
 // ── Admin: manually trigger the renewal reminder check (for testing) ──
@@ -313,7 +314,7 @@ router.post('/admin/build-purchases', requireAdmin, async (req, res) => {
     if (!userId || !tier) {
       return res.status(400).json({ error: 'user_id and tier are required' });
     }
-    const validTiers = new Set(['basic', 'professional', 'enterprise']);
+    const validTiers = new Set(await pricing.getTierSlugs());
     if (!validTiers.has(tier)) {
       return res.status(400).json({ error: 'Invalid tier' });
     }
@@ -403,7 +404,8 @@ async function maybeSendBuildReadyEmail(build) {
     );
     if (rows.length === 0) return;
     const billingUrl = `${FRONTEND_URL}/billing`;
-    await sendBuildReadyEmail(rows[0].email, rows[0].name, build.tier, billingUrl);
+    const tierName = await pricing.getTierName(build.tier);
+    await sendBuildReadyEmail(rows[0].email, rows[0].name, tierName, billingUrl);
     await pool.query(
       'UPDATE build_purchases SET build_ready_email_sent_at = NOW() WHERE id = $1',
       [build.id]
@@ -453,7 +455,7 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
             type: 'build',
             customerEmail: session.customer_details?.email || session.customer_email,
             customerName: session.customer_details?.name,
-            tier,
+            tier: await pricing.getTierName(tier),
             amountCents: session.amount_total,
             currency: session.currency,
           }).catch((err) => console.error('Purchase notification email failed:', err));
@@ -481,8 +483,15 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
         const sub = event.data.object;
-        const priceId = sub.items.data[0]?.price?.id;
-        const priceInfo = PRICE_MAP[priceId] || { tier: 'unknown', interval: 'unknown' };
+        const price = sub.items.data[0]?.price;
+        const priceId = price?.id;
+        // Tier: subscription metadata (set at checkout) → current/legacy price map.
+        // Interval: straight from Stripe. Either can come out null, in which case the
+        // upsert below keeps whatever the row already had instead of overwriting it.
+        const knownPrice = await pricing.getPriceInfo(priceId);
+        const tier = sub.metadata?.tier || knownPrice?.tier || null;
+        const interval = STRIPE_INTERVAL_TO_OURS[price?.recurring?.interval] || knownPrice?.interval || null;
+        if (!tier) console.warn(`Subscription ${sub.id} is on price ${priceId}, which isn't mapped to a tier`);
 
         // Find user by stripe customer ID
         let { rows: userRows } = await pool.query(
@@ -517,7 +526,9 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
             `INSERT INTO subscriptions (user_id, stripe_customer_id, stripe_subscription_id, price_id, tier, billing_interval, status, current_period_end, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), NOW())
              ON CONFLICT (stripe_subscription_id) DO UPDATE
-             SET price_id = EXCLUDED.price_id, tier = EXCLUDED.tier, billing_interval = EXCLUDED.billing_interval,
+             SET price_id = EXCLUDED.price_id,
+                 tier = COALESCE(EXCLUDED.tier, subscriptions.tier),
+                 billing_interval = COALESCE(EXCLUDED.billing_interval, subscriptions.billing_interval),
                  status = EXCLUDED.status, current_period_end = EXCLUDED.current_period_end, updated_at = NOW(),
                  -- A renewal just advanced the billing period — clear the reminder
                  -- flags so next year's renewal gets reminded too, not just year one.
@@ -527,7 +538,7 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
                  renewal_reminder_7d_sent_at = CASE
                    WHEN subscriptions.current_period_end IS DISTINCT FROM EXCLUDED.current_period_end
                    THEN NULL ELSE subscriptions.renewal_reminder_7d_sent_at END`,
-            [userId, sub.customer, sub.id, priceId, priceInfo.tier, priceInfo.interval, sub.status, sub.current_period_end]
+            [userId, sub.customer, sub.id, priceId, tier, interval, sub.status, sub.current_period_end]
           );
 
           if (isNewSubscription) {
@@ -535,8 +546,8 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
               type: 'subscription',
               customerEmail: userRows[0].email,
               customerName: userRows[0].name,
-              tier: priceInfo.tier,
-              interval: priceInfo.interval,
+              tier: await pricing.getTierName(tier),
+              interval,
               amountCents: sub.items.data[0]?.price?.unit_amount,
               currency: sub.currency,
             }).catch((err) => console.error('Purchase notification email failed:', err));

@@ -37,7 +37,7 @@
         </button>
         <span :class="['text-sm font-medium', interval === 'yearly' ? 'text-white' : 'text-slate-500']">
           Yearly
-          <span class="text-emerald-400 text-xs ml-1">Save 20%</span>
+          <span class="text-emerald-400 text-xs ml-1">2 months free</span>
         </span>
       </div>
 
