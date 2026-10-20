@@ -32,6 +32,57 @@ async function getLatestBuildPurchase(userId) {
   return rows[0] || null;
 }
 
+// Resolve tier/interval for a Stripe subscription and upsert it into our subscriptions
+// table. Shared by the webhook and the admin "Sync from Stripe" action so the two can't
+// drift apart. Tier: subscription metadata (set at checkout) → current/legacy price map →
+// fallbackTier. Interval: straight from Stripe. Either can come out null, in which case
+// the upsert keeps whatever the row already had instead of overwriting it.
+async function upsertSubscriptionFromStripe(userId, sub, { fallbackTier = null } = {}) {
+  const price = sub.items.data[0]?.price;
+  const priceId = price?.id;
+  const knownPrice = await pricing.getPriceInfo(priceId);
+  const tier = sub.metadata?.tier || knownPrice?.tier || fallbackTier || null;
+  const interval = STRIPE_INTERVAL_TO_OURS[price?.recurring?.interval] || knownPrice?.interval || null;
+  if (!tier) console.warn(`Subscription ${sub.id} is on price ${priceId}, which isn't mapped to a tier`);
+
+  await pool.query(
+    `INSERT INTO subscriptions (user_id, stripe_customer_id, stripe_subscription_id, price_id, tier, billing_interval, status, current_period_end, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), NOW())
+     ON CONFLICT (stripe_subscription_id) DO UPDATE
+     SET price_id = EXCLUDED.price_id,
+         tier = COALESCE(EXCLUDED.tier, subscriptions.tier),
+         billing_interval = COALESCE(EXCLUDED.billing_interval, subscriptions.billing_interval),
+         status = EXCLUDED.status, current_period_end = EXCLUDED.current_period_end, updated_at = NOW(),
+         -- A renewal just advanced the billing period — clear the reminder
+         -- flags so next year's renewal gets reminded too, not just year one.
+         renewal_reminder_30d_sent_at = CASE
+           WHEN subscriptions.current_period_end IS DISTINCT FROM EXCLUDED.current_period_end
+           THEN NULL ELSE subscriptions.renewal_reminder_30d_sent_at END,
+         renewal_reminder_7d_sent_at = CASE
+           WHEN subscriptions.current_period_end IS DISTINCT FROM EXCLUDED.current_period_end
+           THEN NULL ELSE subscriptions.renewal_reminder_7d_sent_at END`,
+    [userId, sub.customer, sub.id, priceId, tier, interval, sub.status, sub.current_period_end]
+  );
+  return { tier, interval };
+}
+
+// Subscription went active → flip site_live and mark the build as delivered.
+// FUTURE: this is where the actual deploy/go-live hook will be wired in.
+async function activateSite(userId) {
+  await pool.query(
+    `UPDATE users SET site_live = true,
+                      site_live_at = COALESCE(site_live_at, NOW()),
+                      updated_at = NOW()
+     WHERE id = $1`,
+    [userId]
+  );
+  await pool.query(
+    `UPDATE build_purchases SET build_status = 'delivered', updated_at = NOW()
+     WHERE user_id = $1 AND build_status = 'ready'`,
+    [userId]
+  );
+}
+
 // ── Create Subscription Checkout Session ──
 // Gated: user must have a paid build whose build_status is 'ready' or 'delivered'.
 router.post('/create-checkout-session', requireAuth, async (req, res) => {
@@ -306,6 +357,57 @@ router.get('/admin/build-purchases', requireAdmin, async (req, res) => {
   }
 });
 
+// ── Admin: re-sync a user's subscriptions from Stripe ──
+// Repair tool for when a webhook was missed or processed out of order. Finds the user's
+// Stripe customer(s) (ones we already know about, plus any with the user's email), pulls
+// every subscription, and upserts them exactly like the webhook would.
+router.post('/admin/users/:id/sync-stripe', requireAdmin, async (req, res) => {
+  try {
+    const userId = parseInt(req.params.id, 10);
+    if (isNaN(userId)) return res.status(400).json({ error: 'Invalid user ID' });
+
+    const { rows: userRows } = await pool.query('SELECT id, email FROM users WHERE id = $1', [userId]);
+    if (userRows.length === 0) return res.status(404).json({ error: 'User not found' });
+
+    const customerIds = new Set();
+    const { rows: known } = await pool.query(
+      'SELECT DISTINCT stripe_customer_id FROM subscriptions WHERE user_id = $1 AND stripe_customer_id IS NOT NULL',
+      [userId]
+    );
+    known.forEach((r) => customerIds.add(r.stripe_customer_id));
+    const byEmail = await stripe.customers.list({ email: userRows[0].email, limit: 10 });
+    byEmail.data.forEach((c) => customerIds.add(c.id));
+
+    const build = await getLatestBuildPurchase(userId);
+    const subs = [];
+    for (const customerId of customerIds) {
+      const list = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 20 });
+      for (const sub of list.data) {
+        // Skip anything stamped as belonging to a different user.
+        const owner = sub.metadata?.user_id;
+        if (owner && owner !== String(userId)) continue;
+        subs.push(sub);
+      }
+    }
+
+    // Oldest first, so the newest subscription ends up with the latest updated_at
+    // (the Users list shows whichever subscription row was updated most recently).
+    subs.sort((a, b) => a.created - b.created);
+
+    const synced = [];
+    for (const sub of subs) {
+      const { tier, interval } = await upsertSubscriptionFromStripe(userId, sub, { fallbackTier: build?.tier });
+      if (sub.status === 'active') await activateSite(userId);
+      synced.push({ id: sub.id, status: sub.status, tier, interval });
+    }
+
+    res.json({ ok: true, synced });
+  } catch (err) {
+    console.error('Sync from Stripe error:', err);
+    res.status(502).json({ error: err.message || 'Failed to sync from Stripe' });
+  }
+});
+
 // ── Admin: manually flag a user as having paid for a build ──
 router.post('/admin/build-purchases', requireAdmin, async (req, res) => {
   try {
@@ -483,15 +585,6 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
         const sub = event.data.object;
-        const price = sub.items.data[0]?.price;
-        const priceId = price?.id;
-        // Tier: subscription metadata (set at checkout) → current/legacy price map.
-        // Interval: straight from Stripe. Either can come out null, in which case the
-        // upsert below keeps whatever the row already had instead of overwriting it.
-        const knownPrice = await pricing.getPriceInfo(priceId);
-        const tier = sub.metadata?.tier || knownPrice?.tier || null;
-        const interval = STRIPE_INTERVAL_TO_OURS[price?.recurring?.interval] || knownPrice?.interval || null;
-        if (!tier) console.warn(`Subscription ${sub.id} is on price ${priceId}, which isn't mapped to a tier`);
 
         // Find user by stripe customer ID
         let { rows: userRows } = await pool.query(
@@ -518,28 +611,14 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
         }
 
         const userId = userRows[0]?.user_id;
+        if (!userId) {
+          console.error(`Subscription ${sub.id} (customer ${sub.customer}) didn't match any user — use "Sync from Stripe" on the Users page to repair it.`);
+        }
 
         if (userId) {
           const isNewSubscription = event.type === 'customer.subscription.created';
 
-          await pool.query(
-            `INSERT INTO subscriptions (user_id, stripe_customer_id, stripe_subscription_id, price_id, tier, billing_interval, status, current_period_end, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), NOW())
-             ON CONFLICT (stripe_subscription_id) DO UPDATE
-             SET price_id = EXCLUDED.price_id,
-                 tier = COALESCE(EXCLUDED.tier, subscriptions.tier),
-                 billing_interval = COALESCE(EXCLUDED.billing_interval, subscriptions.billing_interval),
-                 status = EXCLUDED.status, current_period_end = EXCLUDED.current_period_end, updated_at = NOW(),
-                 -- A renewal just advanced the billing period — clear the reminder
-                 -- flags so next year's renewal gets reminded too, not just year one.
-                 renewal_reminder_30d_sent_at = CASE
-                   WHEN subscriptions.current_period_end IS DISTINCT FROM EXCLUDED.current_period_end
-                   THEN NULL ELSE subscriptions.renewal_reminder_30d_sent_at END,
-                 renewal_reminder_7d_sent_at = CASE
-                   WHEN subscriptions.current_period_end IS DISTINCT FROM EXCLUDED.current_period_end
-                   THEN NULL ELSE subscriptions.renewal_reminder_7d_sent_at END`,
-            [userId, sub.customer, sub.id, priceId, tier, interval, sub.status, sub.current_period_end]
-          );
+          const { tier, interval } = await upsertSubscriptionFromStripe(userId, sub);
 
           if (isNewSubscription) {
             sendPurchaseNotification({
@@ -553,22 +632,7 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
             }).catch((err) => console.error('Purchase notification email failed:', err));
           }
 
-          // Subscription went active → flip site_live and mark the build as delivered.
-          // FUTURE: this is where the actual deploy/go-live hook will be wired in.
-          if (sub.status === 'active') {
-            await pool.query(
-              `UPDATE users SET site_live = true,
-                                site_live_at = COALESCE(site_live_at, NOW()),
-                                updated_at = NOW()
-               WHERE id = $1`,
-              [userId]
-            );
-            await pool.query(
-              `UPDATE build_purchases SET build_status = 'delivered', updated_at = NOW()
-               WHERE user_id = $1 AND build_status = 'ready'`,
-              [userId]
-            );
-          }
+          if (sub.status === 'active') await activateSite(userId);
         }
         break;
       }

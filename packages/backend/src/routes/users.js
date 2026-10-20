@@ -62,4 +62,41 @@ router.put('/:id', requireAdmin, async (req, res) => {
   }
 });
 
+// Delete a user (admin only). Subscriptions, build purchases, conversations and reset
+// tokens go with them (ON DELETE CASCADE); their sent messages are kept with sender unset.
+router.delete('/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (isNaN(id)) return res.status(400).json({ error: 'Invalid user ID' });
+    if (id === req.user.id) return res.status(400).json({ error: "You can't delete your own account" });
+
+    const { rows: userRows } = await pool.query('SELECT id, role FROM users WHERE id = $1', [id]);
+    if (userRows.length === 0) return res.status(404).json({ error: 'User not found' });
+    if (userRows[0].role === 'admin') {
+      return res.status(400).json({ error: "Admin accounts can't be deleted here" });
+    }
+
+    // Deleting the row doesn't touch Stripe — a live subscription would keep billing
+    // the customer with nothing on our side to show for it.
+    const { rows: live } = await pool.query(
+      `SELECT 1 FROM subscriptions
+       WHERE user_id = $1 AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'incomplete')
+       LIMIT 1`,
+      [id]
+    );
+    if (live.length > 0) {
+      return res.status(409).json({
+        error: 'This user has a live subscription. Cancel it in Stripe first (use "Sync from Stripe" if it was already cancelled), then delete.',
+        code: 'active_subscription',
+      });
+    }
+
+    await pool.query('DELETE FROM users WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete user error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 module.exports = router;

@@ -88,7 +88,44 @@
         <div class="flex items-center justify-between">
           <span class="text-xs text-slate-600">Joined {{ formatDate(user.created_at) }}</span>
           <div class="flex items-center gap-2">
-            <span v-if="user._msg" class="text-xs text-emerald-400">{{ user._msg }}</span>
+            <span v-if="user._msg" :class="['text-xs', user._msgErr ? 'text-red-400' : 'text-emerald-400']">{{ user._msg }}</span>
+
+            <button
+              @click="syncStripe(user)"
+              :disabled="user._syncing"
+              title="Pull this user's subscription state from Stripe"
+              class="text-xs border border-slate-700 hover:border-emerald-500 hover:text-emerald-400 disabled:opacity-50 text-slate-300 px-3 py-1.5 rounded-lg transition-colors"
+            >
+              {{ user._syncing ? 'Syncing...' : 'Sync from Stripe' }}
+            </button>
+
+            <template v-if="user.role !== 'admin'">
+              <button
+                v-if="!user._confirmDelete"
+                @click="user._confirmDelete = true"
+                class="text-xs border border-slate-700 hover:border-red-500 hover:text-red-400 text-slate-400 px-3 py-1.5 rounded-lg transition-colors"
+              >
+                Delete
+              </button>
+              <template v-else>
+                <span class="text-xs text-red-400">Delete {{ user.name }} permanently?</span>
+                <button
+                  @click="deleteUser(user)"
+                  :disabled="user._deleting"
+                  class="text-xs bg-red-500 hover:bg-red-400 disabled:opacity-50 text-white font-medium px-3 py-1.5 rounded-lg transition-colors"
+                >
+                  {{ user._deleting ? 'Deleting...' : 'Yes, delete' }}
+                </button>
+                <button
+                  @click="user._confirmDelete = false"
+                  :disabled="user._deleting"
+                  class="text-xs text-slate-400 hover:text-white px-2 py-1.5 transition-colors"
+                >
+                  Cancel
+                </button>
+              </template>
+            </template>
+
             <button
               v-if="user._editing"
               @click="saveUser(user)"
@@ -148,6 +185,61 @@ async function saveUser(user) {
   }
 }
 
+async function syncStripe(user) {
+  user._syncing = true;
+  user._msg = '';
+  user._msgErr = false;
+  try {
+    const res = await fetch(`/api/billing/admin/users/${user.id}/sync-stripe`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Sync failed');
+
+    // Pull the fresh subscription/build fields without clobbering unsaved URL edits.
+    const freshRes = await fetch('/api/users', { credentials: 'include' });
+    if (freshRes.ok) {
+      const fresh = (await freshRes.json()).find(u => u.id === user.id);
+      if (fresh) {
+        for (const k of ['tier', 'billing_interval', 'sub_status', 'current_period_end', 'site_live',
+          'build_tier', 'build_payment_status', 'build_status', 'build_is_manual', 'build_paid_at']) {
+          user[k] = fresh[k];
+        }
+      }
+    }
+
+    if (data.synced.length === 0) {
+      user._msg = 'No subscription found in Stripe';
+    } else {
+      user._msg = 'Synced: ' + data.synced.map(s => `${s.tier || '?'} · ${s.interval || '?'} (${s.status})`).join(', ');
+    }
+  } catch (err) {
+    user._msgErr = true;
+    user._msg = err.message || 'Sync failed';
+  } finally {
+    user._syncing = false;
+  }
+}
+
+async function deleteUser(user) {
+  user._deleting = true;
+  user._msg = '';
+  user._msgErr = false;
+  try {
+    const res = await fetch(`/api/users/${user.id}`, { method: 'DELETE', credentials: 'include' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Delete failed');
+    users.value = users.value.filter(u => u.id !== user.id);
+  } catch (err) {
+    user._confirmDelete = false;
+    user._msgErr = true;
+    user._msg = err.message || 'Delete failed';
+  } finally {
+    user._deleting = false;
+  }
+}
+
 onMounted(async () => {
   try {
     const res = await fetch('/api/users', { credentials: 'include' });
@@ -160,6 +252,10 @@ onMounted(async () => {
         _editing: false,
         _saving: false,
         _msg: '',
+        _msgErr: false,
+        _syncing: false,
+        _confirmDelete: false,
+        _deleting: false,
       }));
     }
   } catch {
