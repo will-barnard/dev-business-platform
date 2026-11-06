@@ -1,7 +1,14 @@
 <template>
   <div class="group relative overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50 hover:border-slate-700 transition-all duration-300">
-    <!-- Image -->
-    <div class="aspect-video overflow-hidden bg-slate-800">
+    <!-- Image (clickable when the project has a link; same target as the title) -->
+    <component
+      :is="titleHref ? 'a' : 'div'"
+      :href="titleHref || undefined"
+      :target="titleHref ? '_blank' : undefined"
+      :rel="titleHref ? 'noopener' : undefined"
+      :aria-label="titleHref ? project.title : undefined"
+      class="block aspect-video overflow-hidden bg-slate-800"
+    >
       <img
         v-if="project.images && project.images.length > 0"
         :src="project.images[0]"
@@ -13,13 +20,20 @@
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
         </svg>
       </div>
-    </div>
+    </component>
 
     <!-- Content -->
     <div class="p-5">
       <div class="flex items-start justify-between gap-3">
         <h3 class="text-lg font-semibold text-white group-hover:text-emerald-400 transition-colors">
-          {{ project.title }}
+          <a
+            v-if="titleHref"
+            :href="titleHref"
+            target="_blank"
+            rel="noopener"
+            class="hover:underline underline-offset-4"
+          >{{ project.title }}</a>
+          <template v-else>{{ project.title }}</template>
         </h3>
         <span v-if="project.is_major" class="shrink-0 text-xs font-mono bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/20">
           Featured
@@ -62,7 +76,18 @@
 </template>
 
 <script setup>
-defineProps({
+import { computed } from 'vue';
+
+const props = defineProps({
   project: { type: Object, required: true },
+});
+
+// Title links to the live site, falling back to GitHub when there isn't one.
+// Only http(s) is accepted since these URLs are admin-entered free text.
+const titleHref = computed(() => {
+  const isWeb = (u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim());
+  if (isWeb(props.project.url)) return props.project.url.trim();
+  if (isWeb(props.project.github_url)) return props.project.github_url.trim();
+  return null;
 });
 </script>
