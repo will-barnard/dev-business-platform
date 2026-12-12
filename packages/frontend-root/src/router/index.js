@@ -7,6 +7,7 @@ const routes = [
   { path: '/pricing', name: 'pricing', component: () => import('../views/Pricing.vue') },
   { path: '/contact', name: 'contact', component: () => import('../views/Contact.vue') },
   { path: '/domain-setup', name: 'domain-setup', component: () => import('../views/DomainSetup.vue') },
+  { path: '/stripe-setup', name: 'stripe-setup', component: () => import('../views/StripeSetup.vue') },
 ];
 
 const router = createRouter({
